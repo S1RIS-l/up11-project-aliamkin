@@ -795,6 +795,7 @@ class MainWindow(QMainWindow):
         self.role_id = role_id
         self.full_name = full_name
         self.user_id = user_id
+        self.db = db if db is not None else Database()
         self.is_logging_out = False
         self.setWindowTitle("Мир Оптики")
         self.resize(1000, 750)
@@ -1256,6 +1257,9 @@ class MainWindow(QMainWindow):
 
             QMessageBox.information(self, "Успех", "Заказ удалён")
             self.load_orders()
+        except psycopg.errors.ForeignKeyViolation:
+            conn.rollback()
+            QMessageBox.critical(self, "Ошибка", "Заказ нельзя удалить: в нём есть позиции")
         except Exception as e:
             conn.rollback()
             QMessageBox.critical(self, "Ошибка", f"Ошибка: {e}")
