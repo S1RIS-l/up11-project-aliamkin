@@ -1,3 +1,4 @@
+#комментарий
 import psycopg
 from psycopg import Error as PsycopgError
 

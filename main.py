@@ -1,4 +1,4 @@
-#Комментарий
+#комментарий
 import sys
 import os
 from decimal import Decimal

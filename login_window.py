@@ -1,3 +1,4 @@
+#комментарий
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QLabel, QLineEdit, 
                                QPushButton, QMessageBox)
 from PySide6.QtGui import QIcon
