@@ -1,6 +1,7 @@
 #комментарий
 import sys
 import os
+import psycopg
 from decimal import Decimal
 from datetime import date
 from PySide6.QtWidgets import (QApplication, QMainWindow, QLabel, QVBoxLayout, 
@@ -12,6 +13,7 @@ from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtCore import Qt
 from database import Database
 from discount import calculate_price
+
 
 def calculate_discount(old_price, new_price):
     if old_price == 0:
@@ -179,8 +181,6 @@ class ProductCard(QDialog):
         self.load_image_button = QPushButton("Загрузить изображение")
         self.load_image_button.clicked.connect(self.load_image)
 
-        
-
         self.delete_button = QPushButton("Удалить")
         self.delete_button.setStyleSheet("""
             QPushButton {
@@ -294,7 +294,6 @@ class ProductCard(QDialog):
         import uuid
         from pathlib import Path
         from PySide6.QtCore import QStandardPaths
-        import psycopg
 
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Выберите изображение", "", "Images (*.png *.jpg *.jpeg)"
@@ -342,8 +341,6 @@ class ProductCard(QDialog):
         self.load_product(self.product_id)
 
     def delete_product(self):
-        import psycopg
-
         reply = QMessageBox.question(
             self, "Удаление", "Вы уверены, что хотите удалить товар?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -555,14 +552,34 @@ class AddOrderDialog(QDialog):
             return
         try:
             cursor = conn.cursor()
+
+            cursor.execute(
+                "SELECT COALESCE(quantity, 0) FROM stock_items "
+                "WHERE product_id = %s AND variant_id = %s",
+                (product_id, variant_id)
+            )
+            result = cursor.fetchone()
+            stock = result[0] if result else 0
+            if stock < quantity:
+                QMessageBox.warning(
+                    self, "Ошибка",
+                    f"Недостаточно товара: остаток {stock}"
+                )
+                return
+
             cursor.execute(
                 "INSERT INTO order_items (order_id, product_id, variant_id, quantity, price) VALUES (%s, %s, %s, %s, %s)",
                 (order_id, product_id, variant_id, quantity, price)
             )
             cursor.execute(
-                "UPDATE stock_items SET quantity = quantity - %s WHERE product_id = %s AND variant_id = %s",
-                (quantity, product_id, variant_id)
+                "UPDATE stock_items SET quantity = quantity - %s "
+                "WHERE product_id = %s AND variant_id = %s AND quantity >= %s",
+                (quantity, product_id, variant_id, quantity)
             )
+            if cursor.rowcount == 0:
+                QMessageBox.warning(self, "Ошибка", "Недостаточно товара на складе")
+                conn.rollback()
+                return
             conn.commit()
             cursor.close()
             QMessageBox.information(self, "Успех", "Товар добавлен в заказ")
@@ -572,6 +589,7 @@ class AddOrderDialog(QDialog):
             QMessageBox.critical(self, "Ошибка", f"Ошибка: {e}")
         finally:
             self.db.release_connection(conn)
+
 
 class EditOrderDialog(QDialog):
     def __init__(self, db, order_id, parent=None):
@@ -789,6 +807,7 @@ class EditOrderDialog(QDialog):
         finally:
             self.db.release_connection(conn)
 
+
 class MainWindow(QMainWindow):
     def __init__(self, role_id=None, full_name=None, user_id=None, db=None):
         super().__init__()
@@ -808,7 +827,6 @@ class MainWindow(QMainWindow):
             }
         """)
         
-        self.db = Database()
         self.products = self.db.get_products()
         
         self.setup_ui()
@@ -887,37 +905,54 @@ class MainWindow(QMainWindow):
 
     def confirm_order(self):
         from datetime import date
-        
-        if self.cart_table.rowCount() == 0 or (self.cart_table.rowCount() == 1 and self.cart_table.item(0, 0).text() == "Итого:"):
+
+        if self.cart_table.rowCount() == 0 or (
+            self.cart_table.rowCount() == 1
+            and self.cart_table.item(0, 0).text() == "Итого:"
+        ):
             QMessageBox.warning(self, "Ошибка", "Корзина пуста")
             return
-        
+
         conn = self.db.get_connection()
         if conn is None:
             QMessageBox.critical(self, "Ошибка", "Нет подключения к БД")
             return
-        
+
         try:
             cursor = conn.cursor()
-            
+
+            # 1) Проверка остатка по конкретному варианту
             for row in range(self.cart_table.rowCount()):
                 item_name = self.cart_table.item(row, 0)
                 if item_name and item_name.text() == "Итого:":
                     continue
                 product_id = int(self.cart_table.item(row, 4).text())
+                variant_id = int(self.cart_table.item(row, 4).data(Qt.ItemDataRole.UserRole))
                 quantity = int(self.cart_table.item(row, 1).text())
-                cursor.execute("SELECT COALESCE(SUM(quantity), 0) FROM stock_items WHERE product_id = %s", (product_id,))
-                stock = cursor.fetchone()[0]
+
+                cursor.execute(
+                    "SELECT COALESCE(quantity, 0) FROM stock_items "
+                    "WHERE product_id = %s AND variant_id = %s",
+                    (product_id, variant_id)
+                )
+                result = cursor.fetchone()
+                stock = result[0] if result else 0
                 if stock < quantity:
-                    QMessageBox.critical(self, "Ошибка", f"Недостаточно товара (ID {product_id}) на складе")
+                    QMessageBox.critical(
+                        self, "Ошибка",
+                        f"Недостаточно товара (ID {product_id}) на складе"
+                    )
                     return
-            
+
+            # 2) Создание заказа
             cursor.execute(
-                "INSERT INTO orders (order_date, user_id, status) VALUES (%s, %s, %s) RETURNING order_id",
+                "INSERT INTO orders (order_date, user_id, status) "
+                "VALUES (%s, %s, %s) RETURNING order_id",
                 (date.today(), self.user_id, "Новый")
             )
             order_id = cursor.fetchone()[0]
-            
+
+            # 3) Позиции и списание остатка
             for row in range(self.cart_table.rowCount()):
                 item_name = self.cart_table.item(row, 0)
                 if item_name and item_name.text() == "Итого:":
@@ -926,27 +961,33 @@ class MainWindow(QMainWindow):
                 variant_id = int(self.cart_table.item(row, 4).data(Qt.ItemDataRole.UserRole))
                 quantity = int(self.cart_table.item(row, 1).text())
                 price = float(self.cart_table.item(row, 2).text())
+
                 cursor.execute(
-                    "INSERT INTO order_items (order_id, product_id, variant_id, quantity, price) VALUES (%s, %s, %s, %s, %s)",
+                    "INSERT INTO order_items (order_id, product_id, variant_id, quantity, price) "
+                    "VALUES (%s, %s, %s, %s, %s)",
                     (order_id, product_id, variant_id, quantity, price)
                 )
                 cursor.execute(
-                    "UPDATE stock_items SET quantity = quantity - %s WHERE product_id = %s AND variant_id = %s",
-                    (quantity, product_id, variant_id)
+                    "UPDATE stock_items SET quantity = quantity - %s "
+                    "WHERE product_id = %s AND variant_id = %s AND quantity >= %s",
+                    (quantity, product_id, variant_id, quantity)
                 )
                 if cursor.rowcount == 0:
-                    QMessageBox.warning(self, "Ошибка", f"Нет остатков для товара (ID {product_id})")
+                    QMessageBox.warning(
+                        self, "Ошибка",
+                        f"Нет остатков для товара (ID {product_id})"
+                    )
                     conn.rollback()
                     return
-            
+
             conn.commit()
             cursor.close()
-            
+
             QMessageBox.information(self, "Успех", "Заказ оформлен")
             self.cart_table.setRowCount(0)
             self.update_total()
             self.load_orders()
-            
+
         except Exception as e:
             conn.rollback()
             QMessageBox.critical(self, "Ошибка", f"Ошибка при сохранении: {e}")
@@ -1479,8 +1520,6 @@ class MainWindow(QMainWindow):
             self.add_order_button.hide()
             self.edit_order_button.hide()
             self.delete_order_button.hide()
-
-        self.check_buttons_visibility()
 
     def check_buttons_visibility(self):
         orders_btn = self.manager_button if self.role_id == 2 else self.admin_button
