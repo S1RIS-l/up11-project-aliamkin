@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QLabel, QVBoxLayout,
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtCore import Qt
 from database import Database
-from discount import calculate_price
+from discount import calculate_price, calculate_prices
 
 
 def calculate_discount(old_price, new_price):
@@ -21,7 +21,11 @@ def calculate_discount(old_price, new_price):
     return (old_price - new_price) / old_price * 100
 
 
-def create_card(product, on_click=None):
+def create_card(product, on_click=None, final_price=None):
+    """
+    product: (product_id, name, category, manufacturer, composition, price, image_path, total_quantity)
+    final_price: цена со скидкой, рассчитанная заранее (батч-запрос). Если None — базовая цена.
+    """
     product_id, name, category, manufacturer, composition, price, image_path, total_quantity = product
     
     card = QWidget()
@@ -87,14 +91,11 @@ def create_card(product, on_click=None):
     if total_quantity is not None and total_quantity > 5:
         qty_text = f"Количество: много ({total_quantity})"
         qty_color = "#000000"
-        quantity_label = QLabel(qty_text)
-        quantity_label.setStyleSheet(f"font-size: 14px; color: {qty_color};")
     else:
         qty_text = f"Количество: мало ({total_quantity})"
         qty_color = "#ff8080"
-        quantity_label = QLabel(qty_text)
-        quantity_label.setStyleSheet(f"font-size: 14px; color: {qty_color}; font-weight: bold;")
-        
+    quantity_label = QLabel(qty_text)
+    quantity_label.setStyleSheet(f"font-size: 14px; color: {qty_color}; font-weight: bold;")
     right_layout.addWidget(quantity_label)
     
     composition_label = QLabel(f"Состав: {composition or 'Не указан'}")
@@ -108,7 +109,6 @@ def create_card(product, on_click=None):
     price_layout.addStretch()
     
     old_price = float(price)
-    final_price = calculate_price(product_id, old_price)
     if final_price is None:
         final_price = old_price
     
@@ -119,12 +119,10 @@ def create_card(product, on_click=None):
     price_layout.addWidget(old_price_label)
     
     new_price_label = QLabel(f"{final_price:,.0f} ₽".replace(',', ' '))
-    
     if discount > 15:
         new_price_label.setStyleSheet("color: #2E8B57; font-weight: bold; font-size: 18px;")
     else:
         new_price_label.setStyleSheet("color: black; font-weight: bold; font-size: 18px;")
-    
     price_layout.addWidget(new_price_label)
     
     if discount <= 0:
@@ -864,14 +862,42 @@ class MainWindow(QMainWindow):
 
     def change_quantity(self, new_quantity):
         row = self.cart_table.currentRow()
-        if row >= 0:
-            if not isinstance(new_quantity, int) or new_quantity <= 0:
-                QMessageBox.warning(self, "Количество", "Количество должно быть целым и больше 0")
-                return
-            price = Decimal(self.cart_table.item(row, 2).text())
-            self.cart_table.setItem(row, 1, QTableWidgetItem(str(new_quantity)))
-            self.cart_table.setItem(row, 3, QTableWidgetItem(str(new_quantity * price)))
-            self.update_total()
+        if row < 0:
+            return
+        if not isinstance(new_quantity, int) or new_quantity <= 0:
+            QMessageBox.warning(self, "Количество", "Количество должно быть целым и больше 0")
+            return
+
+        product_id = int(self.cart_table.item(row, 4).text())
+        variant_id = int(self.cart_table.item(row, 4).data(Qt.ItemDataRole.UserRole))
+
+        conn = self.db.get_connection()
+        if conn is None:
+            return
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT COALESCE(quantity, 0) FROM stock_items "
+                "WHERE product_id = %s AND variant_id = %s",
+                (product_id, variant_id)
+            )
+            result = cursor.fetchone()
+            stock = result[0] if result else 0
+            cursor.close()
+        finally:
+            self.db.release_connection(conn)
+
+        if new_quantity > stock:
+            QMessageBox.warning(
+                self, "Количество",
+                f"Доступно только {stock} шт. для выбранного варианта"
+            )
+            return
+
+        price = Decimal(self.cart_table.item(row, 2).text())
+        self.cart_table.setItem(row, 1, QTableWidgetItem(str(new_quantity)))
+        self.cart_table.setItem(row, 3, QTableWidgetItem(str(new_quantity * price)))
+        self.update_total()
 
     def on_change_quantity_clicked(self):
         row = self.cart_table.currentRow()
@@ -1468,13 +1494,23 @@ class MainWindow(QMainWindow):
         self.refresh_catalog()
 
     def refresh_catalog(self):
+        # Батч-расчёт скидок одним запросом (вместо calculate_price на каждый товар)
+        base_prices = {p[0]: float(p[5]) for p in self.products}
+        final_prices = calculate_prices(
+            [p[0] for p in self.products], base_prices, self.db
+        )
+
         for i in reversed(range(self.list_layout.count())):
             widget = self.list_layout.itemAt(i).widget()
             if widget:
                 widget.deleteLater()
         
         for product in self.products:
-            card = create_card(product, on_click=self.open_product_card)
+            card = create_card(
+                product,
+                on_click=self.open_product_card,
+                final_price=final_prices.get(product[0])
+            )
             self.list_layout.addWidget(card)
             
         self.list_layout.addStretch()
@@ -1520,12 +1556,6 @@ class MainWindow(QMainWindow):
             self.add_order_button.hide()
             self.edit_order_button.hide()
             self.delete_order_button.hide()
-
-    def check_buttons_visibility(self):
-        orders_btn = self.manager_button if self.role_id == 2 else self.admin_button
-        print("Orders button visible:", not orders_btn.isHidden())
-        print("Add button visible:", not self.add_order_button.isHidden())
-        print("Edit button visible:", not self.edit_order_button.isHidden())
 
     def logout(self):
         reply = QMessageBox.question(
